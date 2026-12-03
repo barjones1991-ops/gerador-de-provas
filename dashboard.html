@@ -873,7 +873,7 @@
 
     <div class="controls">
       <div class="search-wrap">
-        <input type="search" id="searchInput" aria-label="Buscar provas" placeholder="Buscar por título, disciplina ou turma..." />
+        <input type="search" id="searchInput" aria-label="Buscar provas" placeholder="Buscar por título, disciplina, turma ou professor..." />
       </div>
       <select class="select-control" id="classFilter" aria-label="Filtrar por turma"><option value="">Todas as turmas</option></select>
       <select class="select-control" id="subjectFilter" aria-label="Filtrar por disciplina">
@@ -1086,9 +1086,10 @@
     document.getElementById('examTabs').addEventListener('click', event => {
       const button = event.target.closest('[data-stage]');
       if (!button) return;
-      currentFilter = button.dataset.stage;
-      renderExams();
-      document.querySelector(`[data-stage="${currentFilter}"]`).focus();
+      selectExamStage(button.dataset.stage);
+    });
+    document.getElementById('examsGrid').addEventListener('click', event => {
+      if (event.target.closest('[data-show-all-stages]')) selectExamStage('all');
     });
     document.getElementById('clearFiltersBtn').addEventListener('click', clearExamFilters);
     document.getElementById('reloadExamsBtn').addEventListener('click', loadExams);
@@ -1236,6 +1237,16 @@
     return true;
   }
 
+  function selectExamStage(stage) {
+    currentFilter = stage;
+    renderExams();
+    document.querySelector(`[data-stage="${stage}"]`)?.focus();
+  }
+
+  function normalizeExamSearch(value) {
+    return String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('pt-BR').trim();
+  }
+
   function clearExamFilters() {
     currentSubject = ''; currentTerm = ''; currentClass = '';
     ['searchInput', 'subjectFilter', 'termFilter', 'classFilter'].forEach(id => document.getElementById(id).value = '');
@@ -1255,18 +1266,18 @@
 
   function renderExams() {
     const grid = document.getElementById('examsGrid');
-    const search = document.getElementById('searchInput').value.toLowerCase();
+    const search = normalizeExamSearch(document.getElementById('searchInput').value);
+    const searchTerms = search.split(/\s+/).filter(Boolean);
 
     let filtered = exams;
     if (currentSubject) filtered = filtered.filter(e => (e.subject || '') === currentSubject);
     if (currentTerm) filtered = filtered.filter(e => (e.term || '') === currentTerm);
     if (currentClass) filtered = filtered.filter(e => (e.class_name || '') === currentClass);
-    if (search) filtered = filtered.filter(e =>
-      (e.title || '').toLowerCase().includes(search) ||
-      (e.subject || '').toLowerCase().includes(search) ||
-      (e.class_name || '').toLowerCase().includes(search) ||
-      (e.teacher || '').toLowerCase().includes(search)
-    );
+    if (searchTerms.length) filtered = filtered.filter(exam => {
+      const fields = [exam.title, exam.subject, exam.class_name, exam.teacher].map(normalizeExamSearch);
+      return searchTerms.every(term => fields.some(field => field.includes(term)));
+    });
+    const matchingAcrossStages = filtered.length;
     document.getElementById('examTabs').innerHTML = teacherStages.map(([stage, label]) => `<button type="button" class="exam-tab" data-stage="${stage}" aria-pressed="${stage === currentFilter}">${label}<span>${filtered.filter(exam => matchesTeacherStage(exam, stage)).length}</span></button>`).join('');
     filtered = sortExams(filtered.filter(exam => matchesTeacherStage(exam, currentFilter)));
 
@@ -1277,11 +1288,13 @@
     document.getElementById('clearFiltersBtn').hidden = !hasFilters;
 
     if (filtered.length === 0) {
+      const canSeeOtherStages = hasFilters && currentFilter !== 'all' && matchingAcrossStages > 0;
       grid.innerHTML = `
           <div class="empty">
             <div class="empty-icon">${hasFilters ? '🔍' : '📄'}</div>
-          <h2>${hasFilters ? 'Nenhuma prova encontrada' : !exams.length ? 'Sua primeira prova começa aqui' : currentFilter === 'attention' ? 'Nenhum ajuste pendente' : 'Nenhuma prova nesta etapa'}</h2>
-          <p>${hasFilters ? 'Tente outra busca ou limpe os filtros.' : !exams.length ? 'Você ainda não criou provas.' : currentFilter === 'attention' ? 'Suas provas não têm ajustes pendentes nesta lista.' : 'As provas aparecerão aqui conforme o andamento.'}</p>
+          <h2>${canSeeOtherStages ? 'Nenhuma prova nesta etapa' : hasFilters ? 'Nenhuma prova encontrada' : !exams.length ? 'Sua primeira prova começa aqui' : currentFilter === 'attention' ? 'Nenhum ajuste pendente' : 'Nenhuma prova nesta etapa'}</h2>
+          <p>${canSeeOtherStages ? 'Há resultados em outras etapas com a busca e os filtros atuais.' : hasFilters ? 'Tente outra busca ou limpe os filtros.' : !exams.length ? 'Você ainda não criou provas.' : currentFilter === 'attention' ? 'Suas provas não têm ajustes pendentes nesta lista.' : 'As provas aparecerão aqui conforme o andamento.'}</p>
+          ${canSeeOtherStages ? '<button type="button" class="btn-profile" data-show-all-stages>Ver resultados de todas as etapas</button>' : ''}
           ${!hasFilters && !exams.length && canCreateExam ? `<button class="btn-new" onclick="openNewExamModal()">＋ Nova Prova</button>` : ''}
         </div>`;
       return;
