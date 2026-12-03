@@ -143,6 +143,111 @@ let checks = 0;
     assert.equal((await asUser(5, 'SELECT name FROM storage.objects WHERE name=$1', [examObject])).rows.length, 1);
     checks++; console.log('OK SQL operador autorizado carrega imagens da fila de impressao');
     await asUser(5, 'SELECT public.mark_exam_printed($1)', [exam]); checks++;
+
+    // O mesmo registro atravessa as três telas usando o banco isolado.
+    {
+      const vm = require('node:vm');
+      const { parseHTML } = require('linkedom');
+      const ExamSafety = require('../js/exam-safety.js');
+      const id = uuid(305);
+      const note = 'Acrescente a unidade da resposta.';
+      const exactVersion = row => row ? { ...row, updated_at: row.exact_updated_at } : null;
+      const readExam = async n => exactVersion((await asUser(n, 'SELECT *, updated_at::text AS exact_updated_at FROM exams WHERE id=$1', [id])).rows[0]);
+      const question = text => [{ type: 'discursiva', text, points: '10,0', lines: 3 }];
+      const teacher = 4, coordinator = 3, printer = 5;
+      await asUser(teacher, 'INSERT INTO exams(id,user_id,title,class_name,questions,total_value) VALUES ($1,$2,$3,$4,$5,$6)',
+        [id, uuid(teacher), 'Prova fictícia de medidas', '5A', JSON.stringify(question('Qual é a medida?')), '10,0']);
+
+      function loadPage(filename, role) {
+        const { document, window } = parseHTML(fs.readFileSync(path.join(root, filename), 'utf8'));
+        const select = window.HTMLSelectElement.prototype;
+        if (!Object.getOwnPropertyDescriptor(select, 'value').set) Object.defineProperty(select, 'value', {
+          configurable: true, get() { return this.querySelector('option[selected]')?.value || this.querySelector('option')?.value || ''; },
+          set(value) { for (const option of this.querySelectorAll('option')) option.toggleAttribute('selected', option.value === String(value)); },
+        });
+        const location = { search: '', href: '', origin: 'https://example.invalid' };
+        const auth = {
+          getCurrentUser: () => ({ id: uuid(role), email: 'ficticio@example.invalid' }),
+          canEditExam: () => role === teacher, canDeleteExam: () => false, hasRole: list => role === printer && list.includes('print_operator'),
+          authenticatedRequest: async (target, options = {}) => {
+            const url = new URL(target, location.origin);
+            const payload = options.body ? JSON.parse(options.body) : {};
+            if (url.pathname === '/rpc/mark_exam_printed') {
+              assert.equal(payload.target_exam_id, id);
+              return (await asUser(role, 'SELECT public.mark_exam_printed($1)', [id])).rows;
+            }
+            assert.equal(url.pathname, '/exams');
+            if (options.method === 'PATCH') {
+              assert.equal(url.searchParams.get('id'), 'eq.' + id);
+              const keys = Object.keys(payload);
+              assert(keys.every(key => /^[a-z_]+$/.test(key)));
+              const values = keys.map(key => payload[key] && typeof payload[key] === 'object' ? JSON.stringify(payload[key]) : payload[key]);
+              const version = url.searchParams.get('updated_at');
+              assert(version?.startsWith('eq.'));
+              return (await asUser(role,
+                'UPDATE exams SET ' + keys.map((key, i) => key + '=$' + (i + 1)).join(',') +
+                ' WHERE id=$' + (keys.length + 1) + ' AND updated_at=$' + (keys.length + 2) + ' RETURNING *, updated_at::text AS exact_updated_at',
+                [...values, id, version.slice(3)])).rows.map(exactVersion);
+            }
+            const found = await readExam(role);
+            return found ? [found] : [];
+          },
+        };
+        const ctx = vm.createContext({ document, ExamSafety, URL, URLSearchParams, location, confirm: () => true, addEventListener() {},
+          window: { location }, setTimeout() {}, clearTimeout() {}, testAuth: auth, id, note });
+        for (const script of document.querySelectorAll('script:not([src])')) vm.runInContext(script.textContent, ctx, { filename });
+        return { document, ctx, location, run: code => vm.runInContext(code, ctx) };
+      }
+
+      const dashboard = loadPage('dashboard.html', teacher);
+      dashboard.ctx.row = await readExam(teacher);
+      await dashboard.run('auth=testAuth; exams=[row]; sendToReview(id)');
+      assert.equal((await readExam(coordinator)).review_status, 'enviada', dashboard.document.querySelector('#toast').textContent);
+
+      const review = loadPage('coordenacao.html', coordinator);
+      review.ctx.row = await readExam(coordinator);
+      assert.equal(await review.run("auth=testAuth; reviews=[row]; updateReviewStatus(id,'devolvida',{review_notes:note,locked_at:null},'Devolvida')"), true);
+      assert.equal((await readExam(teacher)).review_notes, note);
+
+      const revised = 'Qual é a medida em centímetros?';
+      const edited = await asUser(teacher, 'UPDATE exams SET questions=$1,updated_at=now() WHERE id=$2 RETURNING *, updated_at::text AS exact_updated_at',
+        [JSON.stringify(question(revised)), id]);
+      assert.equal(edited.rows.length, 1, 'professor corrige a mesma prova devolvida');
+      dashboard.ctx.row = exactVersion(edited.rows[0]);
+      await dashboard.run('exams=[row]; sendToReview(id)');
+      assert.equal((await readExam(coordinator)).review_status, 'enviada', dashboard.document.querySelector('#toast').textContent);
+
+      review.ctx.row = await readExam(coordinator);
+      await review.run('reviews=[row]; approveExam(id)');
+      assert.equal((await readExam(coordinator)).review_status, 'aprovada', review.document.querySelector('#toast').textContent);
+      assert.equal((await asUser(teacher, 'UPDATE exams SET title=$1 WHERE id=$2 RETURNING id', ['Edição indevida', id])).rows.length, 0);
+      await review.run("openPrintModal(id); document.getElementById('printCopiesInput').value='2'; sendToPrint()");
+      const queued = await readExam(printer);
+      assert.equal(queued?.print_status, 'enviada', review.document.querySelector('#toast').textContent);
+      assert.equal(queued.print_copies, 2);
+
+      const printQueue = loadPage('impressao.html', printer);
+      printQueue.ctx.row = queued;
+      printQueue.run('auth=testAuth; jobs=[row]; renderPrintQueue(); openPdf(id)');
+      assert.equal(printQueue.location.href, 'print.html?id=' + id + '&from=impressao');
+      assert.ok(printQueue.document.querySelector('button[aria-label="Abrir PDF"]'));
+
+      const preview = loadPage('print.html', printer);
+      preview.ctx.exam = queued;
+      preview.run('currentExam=exam; renderExam(exam,true)');
+      assert.match(preview.document.querySelector('.question-block').textContent, /centímetros/);
+
+      await printQueue.run('markPrinted(id)');
+      const done = await readExam(coordinator);
+      assert.equal(done.print_status, 'impressa');
+      assert.equal(done.printed_by, uuid(printer));
+      assert.ok(done.printed_at);
+      assert.deepEqual(done.review_history.map(entry => entry.action), ['enviada','devolvida','enviada','aprovada']);
+      printQueue.run("document.getElementById('statusFilter').value='impressa'; renderPrintQueue()");
+      assert.ok(printQueue.document.querySelector('button[aria-label="PDF bloqueado"][disabled]'));
+      checks++; console.log('OK FLUXO prova fictícia: envio, devolução, correção, aprovação, prévia e impressão registrada');
+    }
+
     const bank = uuid(301);
     const bankObject = `${uuid(4)}/bank-${bank}/shared.png`;
     await db.query("INSERT INTO storage.objects(bucket_id,name) VALUES ('exam-images',$1)", [bankObject]);
